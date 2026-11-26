@@ -10,7 +10,7 @@ fi
 
 DARKICE_CFG="${DARKICE_CFG:-/etc/darkice.cfg}"
 ICECAST_SERVICE="${ICECAST_SERVICE:-icecast2}"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
+PYTHON_BIN="${PYTHON_BIN:-/home/tom2w/vinyl-now-playing/venv/bin/python}"
 APP_DIR="${APP_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 APP_MAIN="${APP_MAIN:-$APP_DIR/src/main.py}"
 
@@ -36,10 +36,19 @@ if systemctl list-unit-files | grep -q "^${ICECAST_SERVICE}.service"; then
   sudo systemctl start "$ICECAST_SERVICE"
 fi
 
-# 4) Start DarkIce (kill existing)
+# 4) Kill any existing Python app instance and wait for it to exit
+pkill -f "$APP_MAIN" || true
+for i in $(seq 1 10); do
+  pgrep -f "$APP_MAIN" > /dev/null || break
+  sleep 1
+done
+# Force kill if still alive after 10s
+pkill -9 -f "$APP_MAIN" 2>/dev/null || true
+
+# 5) Start DarkIce (kill existing)
 sudo pkill -f '^darkice' || true
 sudo darkice -c "$DARKICE_CFG" &
 
-# 5) Start Python app
+# 6) Start Python app
 cd "$APP_DIR"
 exec "$PYTHON_BIN" "$APP_MAIN"

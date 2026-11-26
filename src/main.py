@@ -7,16 +7,17 @@ import time
 import base64
 import hashlib
 import hmac
-import audioop
 import warnings
 import subprocess
 import signal
 from difflib import SequenceMatcher
 from datetime import datetime
+from threading import Thread
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+from flask import Flask, Response, jsonify, request
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -35,6 +36,8 @@ NOW_PLAYING_PATH  = os.getenv(
 NOW_PLAYING_POST_URL = os.getenv("NOW_PLAYING_POST_URL")  # optional: push to your API
 
 DEFAULT_TIMEOUT = int(os.getenv("DEFAULT_TIMEOUT", "12"))
+IDLE_AFTER          = int(os.getenv("IDLE_AFTER", "300"))   # seconds of silence before idle (default 5 min)
+NEEDLE_LIFT_TICKS   = int(os.getenv("NEEDLE_LIFT_TICKS", "8"))  # silent ticks (~3s each) before assuming needle lifted
 
 # ---------- HTTP session with retries ----------
 session = requests.Session()
@@ -47,6 +50,11 @@ session.mount("http://", HTTPAdapter(max_retries=retry))
 current_album = None
 current_track_index = 0
 _stop = False
+_restart = False
+_skip = False
+_audible = False  # True when volume is above silence threshold
+
+CMD_FILE = os.getenv("CMD_FILE", "/tmp/vinyl_cmd")
 
 # ---------- Utils ----------
 def log(level, message):
@@ -73,17 +81,29 @@ def _post_json(url, payload):
 def clean_title(title):
     return re.sub(r"(\[.*?\]|\(.*?\)|Remaster|Deluxe|\bLive\b|Edition|Official Video|\d{4})", "", title or "").strip()
 
-# Flip only status/code while preserving last metadata
-def set_playing_status(is_playing: bool, code: int):
+def _normalize(title):
+    """Lowercase, strip punctuation and filler words for loose comparison."""
+    t = clean_title(title).lower()
+    t = re.sub(r"[&''\-]", " ", t)   # & ' - → space
+    t = re.sub(r"\bn\b", "", t)       # standalone 'n' → remove
+    t = re.sub(r"[^\w\s]", "", t)     # remaining punctuation
+    return re.sub(r"\s+", " ", t).strip()
+
+_last_status: tuple = (None, None)
+
+def set_playing_status(code: int):
+    global _last_status
     try:
         data = {}
         if os.path.exists(NOW_PLAYING_PATH):
             with open(NOW_PLAYING_PATH, "r") as f:
                 data = json.load(f)
-        data["status"] = is_playing
+        data["status"] = _audible
         data["code"] = code
         _atomic_write(NOW_PLAYING_PATH, data)
-        log("INFO", f"Status -> {is_playing} ({code})")
+        if (_audible, code) != _last_status:
+            log("INFO", f"Status -> {_audible} ({code})")
+            _last_status = (_audible, code)
         _post_json(NOW_PLAYING_POST_URL, data)
     except Exception as e:
         log("WARNING", f"Couldn't write status: {e}")
@@ -114,9 +134,7 @@ def get_stream_volume():
         r = subprocess.run(cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
         for line in r.stderr.split("\n"):
             if "mean_volume" in line:
-                mv = float(re.search(r"mean_volume: ([\-\d\.]+) dB", line).group(1))
-                log("DEBUG", f"Gemeten volume: {mv} dBFS")
-                return mv
+                return float(re.search(r"mean_volume: ([\-\d\.]+) dB", line).group(1))
         log("WARNING", "Kon geen volume meten met FFmpeg.")
         return None
     except Exception as e:
@@ -146,36 +164,56 @@ def recognize_audio(audio_bytes):
     )
 
     try:
-        result = response.json()
-        log("DEBUG", f"ACRCloud HTTP {response.status_code}")
-        log("DEBUG", f"ACRCloud raw JSON: {json.dumps(result, indent=2)}")
-        return result
+        return response.json()
     except Exception as e:
-        log("ERROR", f"Failed to parse ACRCloud response: {e}")
-        log("ERROR", f"Raw response text: {response.text[:500]}...")
+        log("ERROR", f"ACRCloud response parse error: {e} — {response.text[:200]}")
         return {}
 
 def extract_metadata(result):
     md = result.get('metadata', {})
-    music = (md.get('music') or md.get('humming') or [])
+    music = md.get('music') or []
     if not music:
-        log("WARNING", "Geen herkenbare muziek gevonden.")
-        return "Unknown", "Unknown", "Unknown", 0, 0, "none"
+        humming = md.get('humming') or []
+        if humming and humming[0].get('score', 0) >= 0.75:
+            music = humming
+            log("WARNING", f"Geen fingerprint match, humming fallback (score {humming[0]['score']:.2f}).")
+        else:
+            if humming:
+                log("WARNING", f"Humming score te laag ({humming[0].get('score', 0):.2f}) — genegeerd.")
+            log("WARNING", "Geen herkenbare muziek gevonden.")
+            return "Unknown", "Unknown", "Unknown", 0, 0, "none"
     m = music[0]
-    play_offset_ms = max(m.get('play_offset_ms', 0) + 30000, 0)  # compensate minor lag
-    return (
-        clean_title(m.get('title', 'Unknown')),
-        m['artists'][0]['name'] if m.get('artists') else "Unknown Artist",
-        clean_title(m['album'].get('name', 'Unknown Album') if m.get('album') else "Unknown Album"),
-        play_offset_ms,
-        m.get('duration_ms', 0),
-        "music"
-    )
+    title  = clean_title(m.get('title', 'Unknown'))
+    artist = m['artists'][0]['name'] if m.get('artists') else "Unknown Artist"
+    album  = clean_title(m['album'].get('name', 'Unknown Album') if m.get('album') else "Unknown Album")
+    play_offset_ms = m.get('play_offset_ms', 0)
+    duration_ms    = int(m.get('duration_ms', 0))
+    score          = m.get('score', '?')
+    log("INFO", f"ACRCloud: {artist} — {title} ({album}) offset={play_offset_ms//1000}s score={score}")
+    return title, artist, album, play_offset_ms, duration_ms, "music"
 
 # ---------- Discogs ----------
 _discogs_release_cache = {}
 
+EXCLUDE_FOLDER_NAMES = {"?"}
+
+def fetch_discogs_folders():
+    headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}"}
+    r = session.get(
+        f"https://api.discogs.com/users/{DISCOGS_USERNAME}/collection/folders",
+        headers=headers, timeout=DEFAULT_TIMEOUT
+    )
+    if r.status_code != 200:
+        return set()
+    folders = {f['name']: f['id'] for f in r.json().get('folders', [])}
+    excluded_ids = {folders[name] for name in EXCLUDE_FOLDER_NAMES if name in folders}
+    for name in EXCLUDE_FOLDER_NAMES:
+        if name in folders:
+            log("INFO", f"Discogs folder '{name}' uitgesloten (id={folders[name]})")
+    return excluded_ids
+
 def fetch_discogs_collection():
+    excluded_ids = fetch_discogs_folders()
     releases, page = [], 1
     headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}"}
     while True:
@@ -185,29 +223,117 @@ def fetch_discogs_collection():
         )
         if r.status_code != 200:
             break
-        page_data = r.json().get("releases", [])
-        releases.extend(page_data)
-        if len(page_data) < 100:
+        raw = r.json().get("releases", [])
+        releases.extend(rel for rel in raw if rel.get('folder_id') not in excluded_ids)
+        if len(raw) < 100:
             break
         page += 1
-    log("INFO", f"Fetched {len(releases)} releases from Discogs.")
+    log("INFO", f"Fetched {len(releases)} releases from Discogs (excl. {excluded_ids}).")
     return releases
 
 def find_album_and_tracklist(artist, album, collection, track_title):
     headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}"}
-    cand = [r for r in collection if artist.lower() in r['basic_information']['artists'][0]['name'].lower()]
+    cand = [r for r in collection if
+        artist.lower() in r['basic_information']['artists'][0]['name'].lower() or
+        r['basic_information']['artists'][0]['name'].lower() in artist.lower()]
     for rel in cand:
         rid = rel['id']
+        rel_title = rel['basic_information'].get('title', '?')
         if rid not in _discogs_release_cache:
             rr = session.get(f"https://api.discogs.com/releases/{rid}", headers=headers, timeout=DEFAULT_TIMEOUT)
             if rr.status_code != 200:
                 continue
             _discogs_release_cache[rid] = rr.json()
         details = _discogs_release_cache[rid]
+        best_ratio, best_title = 0, ""
+        acr = _normalize(track_title)
         for t in details.get('tracklist', []):
-            if SequenceMatcher(None, clean_title(t.get('title','')).lower(), clean_title(track_title).lower()).ratio() > 0.7:
+            discogs = _normalize(t.get('title', ''))
+            ratio = SequenceMatcher(None, discogs, acr).ratio()
+            if ratio > best_ratio:
+                best_ratio, best_title = ratio, t.get('title', '')
+            if ratio > 0.8 or (acr and acr in discogs) or (discogs and discogs in acr):
+                log("INFO", f"Discogs match: '{rel_title}' — '{t['title']}' (score {ratio:.2f})")
                 return details
+        log("DEBUG", f"Beste match in '{rel_title}': '{best_title}' (score {best_ratio:.2f})")
+    log("WARNING", f"Geen Discogs match voor: {artist} - {track_title}")
     return None
+
+def search_discogs_release(artist, album):
+    """Search Discogs for a vinyl release and return the best match id + title, or None."""
+    headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}"}
+    for params in [
+        {"artist": artist, "release_title": album, "type": "release", "format": "vinyl"},
+        {"q": f"{artist} {album}", "type": "release"},
+    ]:
+        try:
+            r = session.get("https://api.discogs.com/database/search",
+                            params=params, headers=headers, timeout=DEFAULT_TIMEOUT)
+            results = r.json().get("results", [])
+            if results:
+                best = results[0]
+                return best["id"], best.get("title", "?")
+        except Exception as e:
+            log("WARNING", f"Discogs zoeken mislukt: {e}")
+    return None, None
+
+def add_to_discogs_collection(release_id):
+    """Add a release to Discogs collection folder 1 (Uncategorized). Returns True on success."""
+    headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}"}
+    try:
+        r = session.post(
+            f"https://api.discogs.com/users/{DISCOGS_USERNAME}/collection/folders/1/releases/{release_id}",
+            headers=headers, timeout=DEFAULT_TIMEOUT
+        )
+        return r.status_code in (200, 201)
+    except Exception as e:
+        log("WARNING", f"Toevoegen aan collectie mislukt: {e}")
+        return False
+
+def fetch_track_duration(artist, title):
+    """Look up track duration via iTunes, then MusicBrainz as fallback. Returns ms or 0."""
+    norm = _normalize(title)
+
+    # 1. iTunes
+    try:
+        r = session.get(
+            "https://itunes.apple.com/search",
+            params={"term": f"{artist} {title}", "entity": "song", "limit": 10},
+            timeout=DEFAULT_TIMEOUT
+        )
+        for result in r.json().get("results", []):
+            if _normalize(result.get("trackName", "")) == norm and result.get("trackTimeMillis"):
+                ms = result["trackTimeMillis"]
+                log("INFO", f"iTunes duur voor '{title}': {ms//60000}:{(ms//1000)%60:02}")
+                return ms
+    except Exception as e:
+        log("WARNING", f"iTunes duur opzoeken mislukt voor '{title}': {e}")
+
+    # 2. MusicBrainz
+    try:
+        r = session.get(
+            "https://musicbrainz.org/ws/2/recording",
+            params={"query": f'artist:"{artist}" recording:"{title}"', "fmt": "json", "limit": 5},
+            headers={"User-Agent": "VinylNowPlaying/1.0"},
+            timeout=DEFAULT_TIMEOUT
+        )
+        for rec in r.json().get("recordings", []):
+            if _normalize(rec.get("title", "")) == norm and rec.get("length"):
+                ms = rec["length"]
+                log("INFO", f"MusicBrainz duur voor '{title}': {ms//60000}:{(ms//1000)%60:02}")
+                return ms
+    except Exception as e:
+        log("WARNING", f"MusicBrainz duur opzoeken mislukt voor '{title}': {e}")
+
+    return 0
+
+def _discogs_duration_ms(track):
+    """Return duration in ms from a Discogs track dict, or 0 if unavailable."""
+    dur_str = (track.get('duration', '') or '').strip()
+    if re.match(r"^\d+:\d+$", dur_str):
+        m, s = map(int, dur_str.split(":"))
+        return (m * 60 + s) * 1000
+    return 0
 
 def find_track_index(title, tracklist):
     for i, t in enumerate(tracklist):
@@ -234,6 +360,7 @@ def update_now_playing(
         "artist": artist,
         "cover": cover,
         "play_offset_ms": play_offset_ms,
+        "play_offset_at": int(time.time() * 1000),
         "duration_ms": duration_ms,
         "source": source,
     }
@@ -250,54 +377,142 @@ def show_current_track(album, idx, play_offset_ms=0, duration_ms=0):
     track = album['tracklist'][idx]
     title = clean_title(track['title'])
     cover = album.get('images', [{}])[0].get('uri', '')
+    time_until_next = (duration_ms - play_offset_ms) // 1000
+    log("INFO", f"Now playing: {album['artists'][0]['name']} - {title} (Track {idx+1}/{len(album['tracklist'])}, {play_offset_ms//60000:02}:{(play_offset_ms//1000)%60:02})")
+    log("INFO", f"Time until next track: {time_until_next//60:02}:{time_until_next%60:02}")
     update_now_playing(
         status=True, code=200, title=title, artist=album['artists'][0]['name'],
         cover=cover, play_offset_ms=play_offset_ms, duration_ms=duration_ms,
         source="music", tracklist=album['tracklist']
     )
+    return time_until_next
 
-# ---------- Graceful shutdown ----------
+def _read_cmd():
+    """Read and clear the command file. Returns command string or None."""
+    try:
+        if os.path.exists(CMD_FILE):
+            with open(CMD_FILE, "r") as f:
+                cmd = f.read().strip()
+            os.remove(CMD_FILE)
+            return cmd or None
+    except Exception:
+        pass
+    return None
+
+# ---------- Signal handlers ----------
 def _handle_stop(signum, frame):
     global _stop
     _stop = True
-signal.signal(signal.SIGINT, _handle_stop)
+
+def _handle_restart(signum, frame):
+    global _restart
+    _restart = True
+    log("INFO", "Restart signaal ontvangen — herkenning opnieuw starten.")
+
+def _handle_skip(signum, frame):
+    global _skip
+    _skip = True
+    log("INFO", "Skip signaal ontvangen — volgende track.")
+
+signal.signal(signal.SIGINT,  _handle_stop)
 signal.signal(signal.SIGTERM, _handle_stop)
+signal.signal(signal.SIGUSR1, _handle_restart)
+signal.signal(signal.SIGUSR2, _handle_skip)
 
 # ---------- Main ----------
 def main():
-    global current_album, current_track_index
+    global current_album, current_track_index, _restart, _skip, _audible
+
+    FLIP_TIMEOUT = int(os.getenv("FLIP_TIMEOUT", "600"))
 
     collection = fetch_discogs_collection()
     was_silent = False
-    low_threshold = -30  # dBFS for inter-track silence
+    waiting_for_flip = False
+    flip_since = None
+    _unrecognized = {}  # (_normalize(artist), _normalize(album)) -> count
+    kantwissel_album = None
+    kantwissel_side = None
+    kantwissel_retries = 0
 
     while not _stop:
+        cmd = _read_cmd()
+        if cmd == "reload":
+            log("INFO", "Discogs collectie opnieuw ophalen...")
+            collection = fetch_discogs_collection()
+            _discogs_release_cache.clear()
+        elif cmd == "prev":
+            if current_album:
+                current_track_index = max(-1, current_track_index - 2)
+                _skip = True
+                log("INFO", "Vorige track.")
+            else:
+                log("WARNING", "Prev commando genegeerd — geen album actief.")
+
+        if _restart:
+            _restart = False
+            current_album = None
+            waiting_for_flip = False
+            flip_since = None
+            was_silent = False
+            set_playing_status(204)
+            continue
+
         volume = get_stream_volume()
         if volume is None:
-            set_playing_status(False, 503)
+            set_playing_status(503)
             time.sleep(5)
             continue
 
-        # NOTE: -45 dBFS as requested
-        if volume < -45:
+        _audible = volume >= -45
+
+        if not _audible:
             if not was_silent:
                 log("INFO", "Stilte gedetecteerd. Wachten op nieuwe track…")
             was_silent = True
-            set_playing_status(False, 204)   # <-- only flip status/code
+            set_playing_status(202 if (waiting_for_flip and current_album) else 204)
             time.sleep(2)
             continue
+
+        if waiting_for_flip:
+            if flip_since and time.time() - flip_since > FLIP_TIMEOUT:
+                log("INFO", f"Kantwissel timeout ({FLIP_TIMEOUT}s) — terug naar idle.")
+                waiting_for_flip = False
+                flip_since = None
+                current_album = None
+                set_playing_status(204)
+                time.sleep(2)
+                continue
+
+            if was_silent:
+                log("INFO", "Volumeherstel na kantwissel — herkenning kant B...")
+                waiting_for_flip = False
+                flip_since = None
+                was_silent = False
+                set_playing_status(102)
+            else:
+                set_playing_status(202)
+                time.sleep(2)
+                continue
 
         if was_silent:
             log("INFO", "Volumeherstel na stilte — nieuwe track vermoedelijk gestart.")
             was_silent = False
+            set_playing_status(102)
 
-        set_playing_status(True, 200)  # heartbeat while active
+        fallback_recognized = False
 
-        # Recognize
         log("INFO", "Start herkenning via ACRCloud…")
+        set_playing_status(102)
+        capture_start = time.time()
         sample, _ = capture_stream(10)
+
         if not sample:
             time.sleep(4)
+            continue
+
+        if _skip:
+            _skip = False
+            log("INFO", "Track overgeslagen (tijdens herkenning).")
             continue
 
         try:
@@ -307,77 +522,334 @@ def main():
             time.sleep(4)
             continue
 
+        if _skip:
+            _skip = False
+            log("INFO", "Track overgeslagen (na herkenning).")
+            continue
+
         title, artist, album, offset, duration, _ = extract_metadata(result)
+
         if title == "Unknown":
-            time.sleep(4)
-            continue
+            if kantwissel_album and kantwissel_side:
+                kantwissel_retries += 1
+                log("WARNING", f"Herkenning mislukt na kantwissel ({kantwissel_retries}x).")
 
-        album_data = find_album_and_tracklist(artist, album, collection, title)
-        if not album_data:
-            time.sleep(3)
-            continue
+                if kantwissel_retries >= 3:
+                    idx = next(
+                        (
+                            i for i, t in enumerate(kantwissel_album["tracklist"])
+                            if re.match(rf"^{kantwissel_side}\d", (t.get("position", "") or "").strip())
+                        ),
+                        None
+                    )
 
-        current_album = album_data
-        current_track_index = find_track_index(title, current_album['tracklist'])
-        show_current_track(current_album, current_track_index, offset, duration)
+                    if idx is not None:
+                        log("INFO", f"Kantwissel fallback: start kant {kantwissel_side} vanaf track {idx+1}.")
 
-        # Track advance via silence→resume
-        last_side = None
+                        current_album = kantwissel_album
+                        current_track_index = idx
+                        last_side = kantwissel_side
+
+                        kantwissel_album = None
+                        kantwissel_side = None
+                        kantwissel_retries = 0
+
+                        duration_ms = _discogs_duration_ms(current_album["tracklist"][idx])
+                        wait_seconds = show_current_track(current_album, current_track_index, 0, duration_ms)
+
+                        fallback_recognized = True
+
+            if not fallback_recognized:
+                time.sleep(4)
+                continue
+
+        if not fallback_recognized:
+            album_data = find_album_and_tracklist(artist, album, collection, title)
+            if not album_data:
+                key = (_normalize(artist), _normalize(album))
+                _unrecognized[key] = _unrecognized.get(key, 0) + 1
+                count = _unrecognized[key]
+                log("INFO", f"Album niet in collectie ({count}/2): {artist} — {album}")
+                if count >= 2:
+                    log("INFO", f"2x herkend — zoeken in Discogs en toevoegen...")
+                    release_id, release_title = search_discogs_release(artist, album)
+                    if release_id and add_to_discogs_collection(release_id):
+                        log("INFO", f"Toegevoegd: '{release_title}' (id={release_id}) — collectie herladen.")
+                        del _unrecognized[key]
+                        collection = fetch_discogs_collection()
+                        _discogs_release_cache.clear()
+                        album_data = find_album_and_tracklist(artist, album, collection, title)
+                    else:
+                        log("WARNING", "Toevoegen mislukt — handmatig toevoegen vereist.")
+                        del _unrecognized[key]
+                if not album_data:
+                    time.sleep(3)
+                    continue
+
+            kantwissel_album = None
+            kantwissel_side = None
+            kantwissel_retries = 0
+            _unrecognized.clear()
+
+            elapsed_ms = int((time.time() - capture_start) * 1000)
+            offset = offset + elapsed_ms
+            log("DEBUG", f"Herkenning duurde {elapsed_ms}ms, gecorrigeerde offset: {offset}ms")
+
+            current_album = album_data
+            current_track_index = find_track_index(title, current_album["tracklist"])
+
+            current_pos = (current_album["tracklist"][current_track_index].get("position", "") or "").strip()
+            side_match = re.match(r"([A-Z])", current_pos)
+            last_side = side_match.group(1) if side_match else None
+
+            wait_seconds = show_current_track(current_album, current_track_index, offset, duration)
+
         while not _stop:
-            # wait until silence
-            while not _stop:
-                v = get_stream_volume()
-                if v is None:
-                    time.sleep(1); continue
-                if v < low_threshold:
-                    log("INFO", f"Stilte: {v} dBFS. Wachten op volgende track…")
-                    set_playing_status(False, 204)  # <-- update during inter-track silence
-                    break
-                time.sleep(1)
+            if _restart:
+                break
 
-            if _stop: break
+            if _skip:
+                _skip = False
+                log("INFO", "Track overgeslagen.")
 
-            # wait until resume
-            while not _stop:
-                v = get_stream_volume()
-                if v is None:
-                    time.sleep(1); continue
-                if v > low_threshold:
-                    log("INFO", f"Herstel: {v} dBFS. Volgende track.")
-                    set_playing_status(True, 200)   # <-- flip back on resume
-                    break
-                time.sleep(1)
+            elif wait_seconds > 0:
+                log("INFO", f"Wacht {wait_seconds//60:02}:{wait_seconds%60:02} op basis van trackduur...")
+                deadline = time.time() + wait_seconds
+                silent_ticks = 0
+                next_heartbeat = time.time() + 60
 
-            if _stop: break
+                while not _stop and not _skip and not _restart and time.time() < deadline:
+                    time.sleep(1)
 
-            # increment track
-            current_track_index += 1
-            if current_track_index >= len(current_album['tracklist']):
-                log("INFO", "Einde album — nieuwe herkenning volgt.")
+                    inner_cmd = _read_cmd()
+                    if inner_cmd == "prev" and current_album:
+                        current_track_index = max(-1, current_track_index - 2)
+                        _skip = True
+                        log("INFO", "Vorige track.")
+                        log("INFO", "Vorige track.")
+                        break
+                    elif inner_cmd == "reload":
+                        log("INFO", "Discogs collectie opnieuw ophalen...")
+                        collection = fetch_discogs_collection()
+                        _discogs_release_cache.clear()
+
+                    if time.time() >= next_heartbeat:
+                        remaining = int(deadline - time.time())
+                        log("INFO", f"Wacht nog {remaining//60:02}:{remaining%60:02}...")
+                        next_heartbeat = time.time() + 60
+
+                    v = get_stream_volume()
+                    if v is not None and v < -45:
+                        silent_ticks += 1
+                        if silent_ticks >= NEEDLE_LIFT_TICKS:
+                            is_last_track = current_album and current_track_index >= len(current_album['tracklist']) - 1
+                            if is_last_track:
+                                log("INFO", "Plaat klaar — einde laatste track.")
+                            else:
+                                log("INFO", "Naald van plaat gehaald — herkenning opnieuw starten.")
+                            _audible = False
+                            current_album = None
+                            waiting_for_flip = False
+                            flip_since = None
+                            set_playing_status(205 if is_last_track else 204)
+                            break
+                    else:
+                        silent_ticks = 0
+
+            elif wait_seconds < 0:
+                log("INFO", "Offset voorbij trackduur — direct naar volgende track.")
+
+            else:
+                log("INFO", "Geen trackduur beschikbaar, monitoren op stilte...")
+                while not _stop:
+                    v = get_stream_volume()
+                    if v is None:
+                        time.sleep(1)
+                        continue
+                    if v < -45:
+                        log("INFO", f"Stilte gedetecteerd ({v} dBFS) — breek uit voor herkenning.")
+                        set_playing_status(204)
+                        break
+                    time.sleep(1)
+
                 current_album = None
-                set_playing_status(False, 204)
+                waiting_for_flip = False
+                flip_since = None
+                break
+
+            if _stop:
+                break
+            if current_album is None:
+                break
+
+            current_track_index += 1
+
+            if current_track_index >= len(current_album["tracklist"]):
+                log("INFO", "Einde album — plaat klaar.")
+                current_album = None
+                waiting_for_flip = False
+                flip_since = None
+                _audible = False
+                set_playing_status(205)
                 time.sleep(5)
                 break
 
-            next_track = current_album['tracklist'][current_track_index]
-            pos = (next_track.get('position', '') or '').strip()
+            next_track = current_album["tracklist"][current_track_index]
+            pos = (next_track.get("position", "") or "").strip()
             m = re.match(r"([A-Z])", pos)
             current_side = m.group(1) if m else None
-            if last_side and current_side and current_side != last_side:
-                log("INFO", f"Kantwissel {last_side}→{current_side}, pauze 5s…")
-                time.sleep(5)
-            last_side = current_side
 
-            dur_str = (next_track.get('duration', '') or '').strip()
+            log("DEBUG", f"Track {current_track_index+1}: pos='{pos}' → kant={current_side}, vorige kant={last_side}")
+
+            if last_side and current_side and current_side != last_side:
+                log("INFO", f"Kantwissel {last_side}→{current_side}. Wacht op herkenning kant {current_side}…")
+                waiting_for_flip = True
+                flip_since = time.time()
+                kantwissel_album = current_album
+                kantwissel_side = current_side
+                kantwissel_retries = 0
+                set_playing_status(202)
+                break
+
+            if current_side is not None:
+                last_side = current_side
+
+            dur_str = (next_track.get("duration", "") or "").strip()
             if re.match(r"^\d+:\d+$", dur_str):
                 minutes, seconds = map(int, dur_str.split(":"))
                 duration_ms = (minutes * 60 + seconds) * 1000
             else:
-                duration_ms = duration
+                track_artist = current_album["artists"][0]["name"]
+                track_title = next_track.get("title", "")
+                duration_ms = fetch_track_duration(track_artist, track_title)
+                if not duration_ms:
+                    log("WARNING", f"Geen duur gevonden voor '{track_title}', val terug op stiltedetectie.")
 
-            show_current_track(current_album, current_track_index, 0, duration_ms)
+            wait_seconds = show_current_track(current_album, current_track_index, 0, duration_ms)
 
     log("INFO", "Stopping main loop.")
 
+# ---------- Web server ----------
+FLASK_HOST = os.getenv("FLASK_HOST", "0.0.0.0")
+FLASK_PORT = int(os.getenv("FLASK_PORT", "5000"))
+
+_flask_app = Flask(__name__)
+
+IDLE_DEFAULT = {
+    "title": "Kies een plaat uit en zet hem aan",
+    "artist": "",
+    "cover": "https://img.freepik.com/free-vector/vinyl-retro-music-illustration_24877-60144.jpg",
+    "play_offset_ms": 0,
+    "play_offset_at": 0,
+    "duration_ms": 0,
+    "source": "",
+    "status": False,
+    "code": 204
+}
+
+def _load_now_playing():
+    try:
+        with open(NOW_PLAYING_PATH, "r") as f:
+            return json.load(f)
+    except Exception:
+        return IDLE_DEFAULT
+
+@_flask_app.route("/now-playing")
+def _route_now_playing():
+    return jsonify(_load_now_playing())
+
+LOG_PATH = os.path.expanduser("~/vinyl.log")
+
+@_flask_app.route("/logs")
+def _route_logs():
+    lines = int(request.args.get("lines", 100))
+    try:
+        with open(LOG_PATH, "r") as f:
+            all_lines = f.readlines()
+        return jsonify({"lines": [l.rstrip() for l in all_lines[-lines:]]})
+    except Exception as e:
+        return jsonify({"lines": [], "error": str(e)})
+
+@_flask_app.route("/logs/stream")
+def _route_logs_stream():
+    def tail():
+        try:
+            with open(LOG_PATH, "r") as f:
+                f.seek(0, 2)  # seek to end
+                last_heartbeat = time.time()
+                while True:
+                    line = f.readline()
+                    if line:
+                        yield f"data: {json.dumps(line.rstrip())}\n\n"
+                        last_heartbeat = time.time()
+                    else:
+                        if time.time() - last_heartbeat > 15:
+                            yield ": heartbeat\n\n"
+                            last_heartbeat = time.time()
+                        time.sleep(0.2)
+        except Exception as e:
+            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+    return Response(tail(), mimetype="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    })
+
+@_flask_app.route("/command/<cmd>", methods=["POST"])
+def _route_command(cmd):
+    global _restart, _skip, _stop
+    log("INFO", f"Commando ontvangen: {cmd}")
+    if cmd == "restart":
+        _restart = True
+    elif cmd == "skip":
+        _skip = True
+    elif cmd == "stop":
+        _stop = True
+    elif cmd in ("prev", "reload"):
+        try:
+            with open(CMD_FILE, "w") as f:
+                f.write(cmd)
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)}), 500
+    elif cmd == "reboot":
+        app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        start_script = os.path.join(app_dir, "start_vinyl.sh")
+        subprocess.Popen(["bash", start_script], close_fds=True)
+        return jsonify({"ok": True, "command": cmd})
+    else:
+        return jsonify({"ok": False, "error": "unknown command"}), 400
+    return jsonify({"ok": True, "command": cmd})
+
+@_flask_app.route("/events")
+def _route_events():
+    def stream():
+        last_mtime = None
+        last_heartbeat = time.time()
+        while True:
+            try:
+                mtime = os.path.getmtime(NOW_PLAYING_PATH)
+                if mtime != last_mtime:
+                    last_mtime = mtime
+                    yield f"data: {json.dumps(_load_now_playing())}\n\n"
+                    last_heartbeat = time.time()
+            except Exception:
+                pass
+            if time.time() - last_heartbeat > 15:
+                yield ": heartbeat\n\n"
+                last_heartbeat = time.time()
+            time.sleep(0.5)
+    return Response(stream(), mimetype="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    })
+
+def _start_webserver():
+    import logging
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)
+    _flask_app.run(host=FLASK_HOST, port=FLASK_PORT, threaded=True)
+
 if __name__ == "__main__":
+    Thread(target=_start_webserver, daemon=True).start()
+    log("INFO", f"Webserver gestart op {FLASK_HOST}:{FLASK_PORT}")
     main()

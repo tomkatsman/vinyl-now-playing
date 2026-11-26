@@ -1,3 +1,3 @@
-urllib3
+flask
 requests
-pyalsaaudio
+urllib3
