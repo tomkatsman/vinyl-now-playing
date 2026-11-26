@@ -12,7 +12,7 @@ import subprocess
 import signal
 from difflib import SequenceMatcher
 from datetime import datetime
-from threading import Thread
+from threading import Thread, RLock
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -56,6 +56,14 @@ _audible = False  # True when volume is above silence threshold
 
 CMD_FILE = os.getenv("CMD_FILE", "/tmp/vinyl_cmd")
 
+# "Not in your collection" prompt shown on the Apple TV. Set by the main loop,
+# cleared by the main loop or by the web server (add / dismiss), so every write
+# of now_playing.json goes through _write_now_playing() under _state_lock.
+_state_lock = RLock()
+_prompt = None              # dict | None — see _make_prompt()
+_dismissed = set()          # prompt ids the user chose to ignore (until restart)
+_reload_requested = False   # set by the web server after adding a release
+
 # ---------- Utils ----------
 def log(level, message):
     ts = datetime.now().strftime("%H:%M:%S")
@@ -67,6 +75,38 @@ def _atomic_write(path, data):
     with open(tmp, "w") as f:
         json.dump(data, f)
     os.replace(tmp, path)
+
+def _write_now_playing(data):
+    """Write now_playing.json (+ optional POST), always carrying the current prompt."""
+    with _state_lock:
+        data = dict(data)
+        if _prompt:
+            data["prompt"] = _prompt
+        else:
+            data.pop("prompt", None)
+        _atomic_write(NOW_PLAYING_PATH, data)
+    _post_json(NOW_PLAYING_POST_URL, data)
+
+def _read_now_playing_file():
+    try:
+        with open(NOW_PLAYING_PATH, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _set_prompt(prompt):
+    """Show (dict) or hide (None) the collection prompt and push it to the TV."""
+    global _prompt
+    with _state_lock:
+        if prompt == _prompt:
+            return
+        _prompt = prompt
+        _write_now_playing(_read_now_playing_file())
+    if prompt:
+        log("INFO", f"Prompt op TV: '{prompt['artist']} — {prompt['album']}' "
+                    f"niet in collectie ({len(prompt['candidates'])} persingen)")
+    else:
+        log("INFO", "Prompt verborgen.")
 
 def _post_json(url, payload):
     if not url:
@@ -94,17 +134,14 @@ _last_status: tuple = (None, None)
 def set_playing_status(code: int):
     global _last_status
     try:
-        data = {}
-        if os.path.exists(NOW_PLAYING_PATH):
-            with open(NOW_PLAYING_PATH, "r") as f:
-                data = json.load(f)
-        data["status"] = _audible
-        data["code"] = code
-        _atomic_write(NOW_PLAYING_PATH, data)
+        with _state_lock:
+            data = _read_now_playing_file()
+            data["status"] = _audible
+            data["code"] = code
+            _write_now_playing(data)
         if (_audible, code) != _last_status:
             log("INFO", f"Status -> {_audible} ({code})")
             _last_status = (_audible, code)
-        _post_json(NOW_PLAYING_POST_URL, data)
     except Exception as e:
         log("WARNING", f"Couldn't write status: {e}")
 
@@ -259,23 +296,67 @@ def find_album_and_tracklist(artist, album, collection, track_title):
     log("WARNING", f"Geen Discogs match voor: {artist} - {track_title}")
     return None
 
-def search_discogs_release(artist, album):
-    """Search Discogs for a vinyl release and return the best match id + title, or None."""
+def search_discogs_candidates(artist, album, limit=8):
+    """Search Discogs for vinyl pressings of an album, most-owned first.
+
+    Only vinyl results — no format-less fallback, so a CD or cassette can
+    never be offered. Returns a list of small dicts for the TV.
+    """
     headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}"}
+    results = []
     for params in [
-        {"artist": artist, "release_title": album, "type": "release", "format": "vinyl"},
-        {"q": f"{artist} {album}", "type": "release"},
+        {"artist": artist, "release_title": album, "type": "release", "format": "Vinyl", "per_page": 50},
+        {"q": f"{artist} {album}", "type": "release", "format": "Vinyl", "per_page": 50},
     ]:
         try:
             r = session.get("https://api.discogs.com/database/search",
                             params=params, headers=headers, timeout=DEFAULT_TIMEOUT)
-            results = r.json().get("results", [])
-            if results:
-                best = results[0]
-                return best["id"], best.get("title", "?")
+            if r.status_code == 200:
+                results = r.json().get("results", [])
         except Exception as e:
             log("WARNING", f"Discogs zoeken mislukt: {e}")
-    return None, None
+        if results:
+            break
+
+    results.sort(key=lambda res: (res.get("community") or {}).get("have", 0), reverse=True)
+    candidates, seen = [], set()
+    for res in results:
+        rid = res.get("id")
+        if not rid or rid in seen:
+            continue
+        seen.add(rid)
+        formats = list(dict.fromkeys(res.get("format") or []))  # dedupe, keep order
+        candidates.append({
+            "release_id": rid,
+            "title":   res.get("title", ""),            # "Artist - Album"
+            "year":    str(res.get("year") or ""),
+            "country": res.get("country") or "",
+            "label":   (res.get("label") or [""])[0],
+            "catno":   res.get("catno") or "",
+            "format":  ", ".join(formats),
+            "thumb":   res.get("cover_image") or res.get("thumb") or "",
+        })
+        if len(candidates) >= limit:
+            break
+    return candidates
+
+def collection_has_album(artist, album, collection):
+    """True if the collection already holds this artist + album title (any pressing)."""
+    a, t = _normalize(artist), _normalize(album)
+    if not a or not t:
+        return False
+    for rel in collection:
+        info = rel.get("basic_information", {})
+        rel_artist = _normalize((info.get("artists") or [{}])[0].get("name", ""))
+        rel_title = _normalize(info.get("title", ""))
+        if not rel_artist or not rel_title:
+            continue
+        if (a in rel_artist or rel_artist in a) and (t in rel_title or rel_title in t):
+            return True
+    return False
+
+def _prompt_id(artist, album):
+    return f"{_normalize(artist)}|{_normalize(album)}"
 
 def add_to_discogs_collection(release_id):
     """Add a release to Discogs collection folder 1 (Uncategorized). Returns True on success."""
@@ -285,7 +366,11 @@ def add_to_discogs_collection(release_id):
             f"https://api.discogs.com/users/{DISCOGS_USERNAME}/collection/folders/1/releases/{release_id}",
             headers=headers, timeout=DEFAULT_TIMEOUT
         )
-        return r.status_code in (200, 201)
+        if r.status_code in (200, 201):
+            log("INFO", f"Toegevoegd aan collectie: release {release_id}")
+            return True
+        log("WARNING", f"Toevoegen aan collectie mislukt: HTTP {r.status_code} {r.text[:160]}")
+        return False
     except Exception as e:
         log("WARNING", f"Toevoegen aan collectie mislukt: {e}")
         return False
@@ -369,8 +454,7 @@ def update_now_playing(
             {"position": t.get("position", ""), "title": clean_title(t.get("title", ""))}
             for t in tracklist if "title" in t and "position" in t
         ]
-    _atomic_write(NOW_PLAYING_PATH, data)
-    _post_json(NOW_PLAYING_POST_URL, data)
+    _write_now_playing(data)
     log("INFO", f"Updated now_playing.json: {title or 'Idle'}")
 
 def show_current_track(album, idx, play_offset_ms=0, duration_ms=0):
@@ -421,7 +505,7 @@ signal.signal(signal.SIGUSR2, _handle_skip)
 
 # ---------- Main ----------
 def main():
-    global current_album, current_track_index, _restart, _skip, _audible
+    global current_album, current_track_index, _restart, _skip, _audible, _reload_requested
 
     FLIP_TIMEOUT = int(os.getenv("FLIP_TIMEOUT", "600"))
 
@@ -433,10 +517,13 @@ def main():
     kantwissel_album = None
     kantwissel_side = None
     kantwissel_retries = 0
+    silent_since = None  # start of the current silence, to auto-hide a stale prompt
 
     while not _stop:
         cmd = _read_cmd()
-        if cmd == "reload":
+        if cmd == "reload" or _reload_requested:
+            _reload_requested = False
+            _unrecognized.clear()
             log("INFO", "Discogs collectie opnieuw ophalen...")
             collection = fetch_discogs_collection()
             _discogs_release_cache.clear()
@@ -454,6 +541,8 @@ def main():
             waiting_for_flip = False
             flip_since = None
             was_silent = False
+            _unrecognized.clear()
+            _set_prompt(None)
             set_playing_status(204)
             continue
 
@@ -469,9 +558,16 @@ def main():
             if not was_silent:
                 log("INFO", "Stilte gedetecteerd. Wachten op nieuwe track…")
             was_silent = True
+            silent_since = silent_since or time.time()
+            if _prompt and time.time() - silent_since > IDLE_AFTER:
+                log("INFO", f"{IDLE_AFTER}s stilte — prompt vervalt.")
+                _set_prompt(None)
+                _unrecognized.clear()
             set_playing_status(202 if (waiting_for_flip and current_album) else 204)
             time.sleep(2)
             continue
+
+        silent_since = None
 
         if waiting_for_flip:
             if flip_since and time.time() - flip_since > FLIP_TIMEOUT:
@@ -566,22 +662,30 @@ def main():
         if not fallback_recognized:
             album_data = find_album_and_tracklist(artist, album, collection, title)
             if not album_data:
-                key = (_normalize(artist), _normalize(album))
+                # Not in the collection: after 2 matching recognitions, offer the
+                # likely vinyl pressings on the TV. Nothing is added automatically —
+                # the user picks one there (POST /collection/add/<id>).
+                key = _prompt_id(artist, album)
                 _unrecognized[key] = _unrecognized.get(key, 0) + 1
                 count = _unrecognized[key]
                 log("INFO", f"Album niet in collectie ({count}/2): {artist} — {album}")
-                if count >= 2:
-                    log("INFO", f"2x herkend — zoeken in Discogs en toevoegen...")
-                    release_id, release_title = search_discogs_release(artist, album)
-                    if release_id and add_to_discogs_collection(release_id):
-                        log("INFO", f"Toegevoegd: '{release_title}' (id={release_id}) — collectie herladen.")
-                        del _unrecognized[key]
-                        collection = fetch_discogs_collection()
-                        _discogs_release_cache.clear()
-                        album_data = find_album_and_tracklist(artist, album, collection, title)
+                if count >= 2 and key not in _dismissed and (not _prompt or _prompt["id"] != key):
+                    if collection_has_album(artist, album, collection):
+                        log("INFO", "Album staat wél in collectie (alleen tracktitel matcht niet) — geen prompt.")
+                        _dismissed.add(key)  # don't check/log again every loop
                     else:
-                        log("WARNING", "Toevoegen mislukt — handmatig toevoegen vereist.")
-                        del _unrecognized[key]
+                        candidates = search_discogs_candidates(artist, album)
+                        if candidates:
+                            _set_prompt({
+                                "id": key,
+                                "artist": artist,
+                                "album": album,
+                                "track": title,
+                                "candidates": candidates,
+                            })
+                        else:
+                            log("WARNING", f"Geen vinyl-persingen gevonden op Discogs voor {artist} — {album}.")
+                            _dismissed.add(key)  # don't search again every loop
                 if not album_data:
                     time.sleep(3)
                     continue
@@ -590,6 +694,7 @@ def main():
             kantwissel_side = None
             kantwissel_retries = 0
             _unrecognized.clear()
+            _set_prompt(None)
 
             elapsed_ms = int((time.time() - capture_start) * 1000)
             offset = offset + elapsed_ms
@@ -819,6 +924,29 @@ def _route_command(cmd):
     else:
         return jsonify({"ok": False, "error": "unknown command"}), 400
     return jsonify({"ok": True, "command": cmd})
+
+@_flask_app.route("/collection/add/<int:release_id>", methods=["POST"])
+def _route_collection_add(release_id):
+    """Add the pressing the user picked on the TV, then reload the collection."""
+    global _reload_requested
+    allowed = {c["release_id"] for c in (_prompt or {}).get("candidates", [])}
+    if release_id not in allowed:
+        return jsonify({"ok": False, "error": "release is not one of the offered pressings"}), 400
+    log("INFO", f"TV: toevoegen aan collectie, release {release_id}")
+    if not add_to_discogs_collection(release_id):
+        return jsonify({"ok": False, "error": "Discogs refused the add"}), 502
+    _set_prompt(None)
+    _reload_requested = True
+    return jsonify({"ok": True, "command": "add"})
+
+@_flask_app.route("/collection/dismiss", methods=["POST"])
+def _route_collection_dismiss():
+    """User chose 'Ignore': hide the prompt and don't ask again for this album."""
+    if _prompt:
+        _dismissed.add(_prompt["id"])
+        log("INFO", f"TV: prompt genegeerd voor {_prompt['artist']} — {_prompt['album']}")
+    _set_prompt(None)
+    return jsonify({"ok": True, "command": "dismiss"})
 
 @_flask_app.route("/events")
 def _route_events():
