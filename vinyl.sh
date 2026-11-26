@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-PID=$(pgrep -f "vinyl-now-playing-v2/src/main.py" | head -1)
+APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_MAIN="$APP_DIR/src/main.py"
+PID=$(pgrep -f "$APP_MAIN" | head -1)
 
 case "$1" in
   restart)  [ -n "$PID" ] && kill -USR1 "$PID" && echo "Restarted (PID $PID)" || echo "Not running" ;;
@@ -9,8 +11,8 @@ case "$1" in
   stop)     [ -n "$PID" ] && kill "$PID" && echo "Stopped (PID $PID)" || echo "Not running" ;;
   reboot)
     [ -n "$PID" ] && kill "$PID" || true
-    for i in $(seq 1 10); do pgrep -f "vinyl-now-playing-v2/src/main.py" > /dev/null || break; sleep 1; done
-    pkill -9 -f "vinyl-now-playing-v2/src/main.py" 2>/dev/null || true
+    for i in $(seq 1 10); do pgrep -f "$APP_MAIN" > /dev/null || break; sleep 1; done
+    pkill -9 -f "$APP_MAIN" 2>/dev/null || true
     cd "$(dirname "$0")" && nohup bash start_vinyl.sh > ~/vinyl.log 2>&1 &
     echo "Herstart voltooid"
     ;;
