@@ -1,0 +1,27 @@
+# Starts DarkIce + the recognition app + web server (port 5000) at boot,
+# and restarts it if it crashes.
+#
+# Install on the Pi (once):   ./vinyl.sh install-service
+# Paths/user below assume the repo lives in /home/tom2w/vinyl-now-playing.
+
+[Unit]
+Description=Vinyl Now Playing (DarkIce + recognition + web server)
+Wants=network-online.target
+After=network-online.target sound.target icecast2.service
+
+[Service]
+Type=simple
+User=tom2w
+WorkingDirectory=/home/tom2w/vinyl-now-playing
+Environment=PYTHONUNBUFFERED=1
+# Keep the log from growing forever: trim to the last 5000 lines on each start.
+ExecStartPre=/bin/sh -c 'f=/home/tom2w/vinyl.log; [ -f "$f" ] && tail -n 5000 "$f" > "$f.tmp" && mv "$f.tmp" "$f" || true'
+ExecStart=/bin/bash /home/tom2w/vinyl-now-playing/start_vinyl.sh
+StandardOutput=append:/home/tom2w/vinyl.log
+StandardError=inherit
+Restart=always
+# The USB audio card or network may not be ready right after boot; retry.
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

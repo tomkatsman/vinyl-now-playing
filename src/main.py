@@ -812,9 +812,9 @@ def _route_command(cmd):
         except Exception as e:
             return jsonify({"ok": False, "error": str(e)}), 500
     elif cmd == "reboot":
-        app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        start_script = os.path.join(app_dir, "start_vinyl.sh")
-        subprocess.Popen(["bash", start_script], close_fds=True)
+        # Let systemd restart us (see systemd/vinyl.service); --no-block so
+        # this request can still return before the process is stopped.
+        subprocess.Popen(["sudo", "systemctl", "restart", "--no-block", "vinyl"], close_fds=True)
         return jsonify({"ok": True, "command": cmd})
     else:
         return jsonify({"ok": False, "error": "unknown command"}), 400
