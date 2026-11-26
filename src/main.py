@@ -63,6 +63,8 @@ _state_lock = RLock()
 _prompt = None              # dict | None — see _make_prompt()
 _dismissed = set()          # prompt ids the user chose to ignore (until restart)
 _reload_requested = False   # set by the web server after adding a release
+_last_heard = None          # last recognition of an album NOT in the collection (for instant "now playing" after add)
+_adopted = None             # album the web server just added + showed; the main loop takes over tracking it
 
 # ---------- Utils ----------
 def log(level, message):
@@ -420,6 +422,21 @@ def _discogs_duration_ms(track):
         return (m * 60 + s) * 1000
     return 0
 
+def fetch_release(release_id):
+    """Full Discogs release (tracklist, images), cached."""
+    if release_id not in _discogs_release_cache:
+        headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}"}
+        try:
+            rr = session.get(f"https://api.discogs.com/releases/{release_id}", headers=headers, timeout=DEFAULT_TIMEOUT)
+        except Exception as e:
+            log("WARNING", f"Release {release_id} ophalen mislukt: {e}")
+            return None
+        if rr.status_code != 200:
+            log("WARNING", f"Release {release_id} ophalen mislukt: HTTP {rr.status_code}")
+            return None
+        _discogs_release_cache[release_id] = rr.json()
+    return _discogs_release_cache[release_id]
+
 def find_track_index(title, tracklist):
     for i, t in enumerate(tracklist):
         if SequenceMatcher(None, clean_title(t.get('title','')).lower(), clean_title(title).lower()).ratio() > 0.7:
@@ -506,6 +523,7 @@ signal.signal(signal.SIGUSR2, _handle_skip)
 # ---------- Main ----------
 def main():
     global current_album, current_track_index, _restart, _skip, _audible, _reload_requested
+    global _last_heard, _adopted
 
     FLIP_TIMEOUT = int(os.getenv("FLIP_TIMEOUT", "600"))
 
@@ -595,69 +613,89 @@ def main():
             was_silent = False
             set_playing_status(102)
 
+        # Just added via the TV (/collection/add)? It's already shown as now
+        # playing; take over tracking it without a new recognition round.
+        with _state_lock:
+            adopted, _adopted = _adopted, None
         fallback_recognized = False
+        if adopted:
+            heard = adopted["heard"]
+            kantwissel_album = None
+            kantwissel_side = None
+            kantwissel_retries = 0
+            _unrecognized.clear()
+            current_album = adopted["album"]
+            current_track_index = adopted["idx"]
+            current_pos = (current_album["tracklist"][current_track_index].get("position", "") or "").strip()
+            side_match = re.match(r"([A-Z])", current_pos)
+            last_side = side_match.group(1) if side_match else None
+            offset = heard["offset"] + int((time.time() - heard["capture_start"]) * 1000)
+            log("INFO", f"Toegevoegd album overgenomen: track {current_track_index+1}, offset {offset}ms")
+            wait_seconds = show_current_track(current_album, current_track_index, offset, heard["duration"])
+            fallback_recognized = True
 
-        log("INFO", "Start herkenning via ACRCloud…")
-        set_playing_status(102)
-        capture_start = time.time()
-        sample, _ = capture_stream(10)
+        if not fallback_recognized:
+            log("INFO", "Start herkenning via ACRCloud…")
+            set_playing_status(102)
+            capture_start = time.time()
+            sample, _ = capture_stream(10)
 
-        if not sample:
-            time.sleep(4)
-            continue
-
-        if _skip:
-            _skip = False
-            log("INFO", "Track overgeslagen (tijdens herkenning).")
-            continue
-
-        try:
-            result = recognize_audio(sample)
-        except Exception as e:
-            log("WARNING", f"ACRCloud error: {e}")
-            time.sleep(4)
-            continue
-
-        if _skip:
-            _skip = False
-            log("INFO", "Track overgeslagen (na herkenning).")
-            continue
-
-        title, artist, album, offset, duration, _ = extract_metadata(result)
-
-        if title == "Unknown":
-            if kantwissel_album and kantwissel_side:
-                kantwissel_retries += 1
-                log("WARNING", f"Herkenning mislukt na kantwissel ({kantwissel_retries}x).")
-
-                if kantwissel_retries >= 3:
-                    idx = next(
-                        (
-                            i for i, t in enumerate(kantwissel_album["tracklist"])
-                            if re.match(rf"^{kantwissel_side}\d", (t.get("position", "") or "").strip())
-                        ),
-                        None
-                    )
-
-                    if idx is not None:
-                        log("INFO", f"Kantwissel fallback: start kant {kantwissel_side} vanaf track {idx+1}.")
-
-                        current_album = kantwissel_album
-                        current_track_index = idx
-                        last_side = kantwissel_side
-
-                        kantwissel_album = None
-                        kantwissel_side = None
-                        kantwissel_retries = 0
-
-                        duration_ms = _discogs_duration_ms(current_album["tracklist"][idx])
-                        wait_seconds = show_current_track(current_album, current_track_index, 0, duration_ms)
-
-                        fallback_recognized = True
-
-            if not fallback_recognized:
+            if not sample:
                 time.sleep(4)
                 continue
+
+            if _skip:
+                _skip = False
+                log("INFO", "Track overgeslagen (tijdens herkenning).")
+                continue
+
+            try:
+                result = recognize_audio(sample)
+            except Exception as e:
+                log("WARNING", f"ACRCloud error: {e}")
+                time.sleep(4)
+                continue
+
+            if _skip:
+                _skip = False
+                log("INFO", "Track overgeslagen (na herkenning).")
+                continue
+
+            title, artist, album, offset, duration, _ = extract_metadata(result)
+
+            if title == "Unknown":
+                if kantwissel_album and kantwissel_side:
+                    kantwissel_retries += 1
+                    log("WARNING", f"Herkenning mislukt na kantwissel ({kantwissel_retries}x).")
+
+                    if kantwissel_retries >= 3:
+                        idx = next(
+                            (
+                                i for i, t in enumerate(kantwissel_album["tracklist"])
+                                if re.match(rf"^{kantwissel_side}\d", (t.get("position", "") or "").strip())
+                            ),
+                            None
+                        )
+
+                        if idx is not None:
+                            log("INFO", f"Kantwissel fallback: start kant {kantwissel_side} vanaf track {idx+1}.")
+
+                            current_album = kantwissel_album
+                            current_track_index = idx
+                            last_side = kantwissel_side
+
+                            kantwissel_album = None
+                            kantwissel_side = None
+                            kantwissel_retries = 0
+
+                            duration_ms = _discogs_duration_ms(current_album["tracklist"][idx])
+                            wait_seconds = show_current_track(current_album, current_track_index, 0, duration_ms)
+
+                            fallback_recognized = True
+
+                if not fallback_recognized:
+                    time.sleep(4)
+                    continue
 
         if not fallback_recognized:
             album_data = find_album_and_tracklist(artist, album, collection, title)
@@ -666,6 +704,8 @@ def main():
                 # likely vinyl pressings on the TV. Nothing is added automatically —
                 # the user picks one there (POST /collection/add/<id>).
                 key = _prompt_id(artist, album)
+                _last_heard = {"key": key, "title": title, "offset": offset,
+                               "capture_start": capture_start, "duration": duration}
                 _unrecognized[key] = _unrecognized.get(key, 0) + 1
                 count = _unrecognized[key]
                 log("INFO", f"Album niet in collectie ({count}/2): {artist} — {album}")
@@ -927,16 +967,32 @@ def _route_command(cmd):
 
 @_flask_app.route("/collection/add/<int:release_id>", methods=["POST"])
 def _route_collection_add(release_id):
-    """Add the pressing the user picked on the TV, then reload the collection."""
-    global _reload_requested
-    allowed = {c["release_id"] for c in (_prompt or {}).get("candidates", [])}
+    """Add the pressing the user picked on the TV, show it as now playing right
+    away, and let the main loop take over tracking it."""
+    global _reload_requested, _adopted
+    prompt = _prompt
+    allowed = {c["release_id"] for c in (prompt or {}).get("candidates", [])}
     if release_id not in allowed:
         return jsonify({"ok": False, "error": "release is not one of the offered pressings"}), 400
     log("INFO", f"TV: toevoegen aan collectie, release {release_id}")
     if not add_to_discogs_collection(release_id):
         return jsonify({"ok": False, "error": "Discogs refused the add"}), 502
+
+    _dismissed.add(prompt["id"])  # it's in the collection now; never prompt for it again
+    heard = _last_heard if _last_heard and _last_heard["key"] == prompt["id"] else None
     _set_prompt(None)
     _reload_requested = True
+
+    # Instant "now playing" from the last recognition of this album.
+    details = fetch_release(release_id) if heard else None
+    if details and details.get("tracklist"):
+        idx = find_track_index(heard["title"], details["tracklist"])
+        offset_now = heard["offset"] + int((time.time() - heard["capture_start"]) * 1000)
+        show_current_track(details, idx, offset_now, heard["duration"])
+        with _state_lock:
+            _adopted = {"album": details, "idx": idx, "heard": heard}
+    else:
+        log("INFO", "Geen recente herkenning bruikbaar — volgende herkenning toont de plaat.")
     return jsonify({"ok": True, "command": "add"})
 
 @_flask_app.route("/collection/dismiss", methods=["POST"])
