@@ -17,7 +17,7 @@ from threading import Thread, RLock
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, request, send_from_directory
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -898,6 +898,16 @@ def _load_now_playing():
             return json.load(f)
     except Exception:
         return IDLE_DEFAULT
+
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web")
+
+@_flask_app.route("/")
+@_flask_app.route("/listen")
+def _route_listen():
+    """Web player: plays the Icecast stream with now-playing metadata (lock screen / AirPlay)."""
+    resp = send_from_directory(WEB_DIR, "listen.html")
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 @_flask_app.route("/now-playing")
 def _route_now_playing():

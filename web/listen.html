@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Vinyl">
+<meta name="theme-color" content="#111">
+<title>Vinyl</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #111; color: #fff;
+    font: 16px/1.3 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; overflow: hidden; }
+  #backdrop { position: fixed; inset: -60px; background: center/cover no-repeat;
+    filter: blur(50px) saturate(1.4) brightness(.55); transform: scale(1.15); transition: background-image .8s; }
+  main { position: relative; height: 100%; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 22px;
+    padding: calc(env(safe-area-inset-top) + 24px) 28px calc(env(safe-area-inset-bottom) + 24px); }
+  #cover { width: min(82vw, 52vh, 460px); aspect-ratio: 1; border-radius: 14px; object-fit: cover;
+    background: #222; box-shadow: 0 24px 60px rgba(0,0,0,.55); transition: transform .4s ease, opacity .4s; }
+  body:not(.playing) #cover { transform: scale(.9); }
+  .meta { width: min(82vw, 460px); text-align: left; }
+  #title { font-size: 22px; font-weight: 700; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #artist { font-size: 19px; margin: 4px 0 0; color: rgba(255,255,255,.7); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #track { font-size: 13px; margin: 6px 0 0; color: rgba(255,255,255,.45); min-height: 1em; }
+  .progress { width: min(82vw, 460px); }
+  .bar { height: 5px; border-radius: 3px; background: rgba(255,255,255,.2); overflow: hidden; }
+  #fill { height: 100%; width: 0; background: rgba(255,255,255,.85); }
+  .times { display: flex; justify-content: space-between; font-size: 12px; color: rgba(255,255,255,.5);
+    margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .progress.hidden { visibility: hidden; }
+  .controls { display: flex; align-items: center; gap: 36px; }
+  button { appearance: none; border: 0; background: none; color: #fff; padding: 0; cursor: pointer; }
+  #play { width: 76px; height: 76px; border-radius: 50%; background: rgba(255,255,255,.95); color: #111;
+    display: grid; place-items: center; }
+  #play svg { width: 34px; height: 34px; }
+  #airplay svg { width: 30px; height: 30px; opacity: .85; }
+  #airplay[hidden] { display: none; }
+  #status { font-size: 13px; color: rgba(255,255,255,.5); min-height: 1em; text-align: center; }
+  .ico-pause { display: none; }
+  body.playing .ico-play { display: none; }
+  body.playing .ico-pause { display: block; }
+</style>
+</head>
+<body>
+<div id="backdrop"></div>
+<main>
+  <img id="cover" alt="" src="">
+  <div class="meta">
+    <p id="title">Verbinden…</p>
+    <p id="artist"></p>
+    <p id="track"></p>
+  </div>
+  <div class="progress hidden" id="progress">
+    <div class="bar"><div id="fill"></div></div>
+    <div class="times"><span id="elapsed">0:00</span><span id="remaining">-0:00</span></div>
+  </div>
+  <div class="controls">
+    <button id="play" aria-label="Afspelen">
+      <svg class="ico-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.5.86l11-6.86a1 1 0 0 0 0-1.72l-11-6.86A1 1 0 0 0 8 5.14z"/></svg>
+      <svg class="ico-pause" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4.5" width="4" height="15" rx="1"/><rect x="14" y="4.5" width="4" height="15" rx="1"/></svg>
+    </button>
+    <button id="airplay" aria-label="AirPlay" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+        <path d="M5 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-1"/>
+        <path d="M12 15l5 6H7z" fill="currentColor"/>
+      </svg>
+    </button>
+  </div>
+  <div id="status"></div>
+</main>
+<audio id="audio" preload="none" x-webkit-airplay="allow"></audio>
+
+<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  // Icecast runs on the same host as this page, port 8000. Override with ?stream=<url>.
+  const STREAM_URL = params.get("stream") || `${location.protocol}//${location.hostname}:8000/vinyl.mp3`;
+  const IDLE_COVER = "data:image/svg+xml;utf8," + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#1c1c1e"/>' +
+    '<circle cx="50" cy="50" r="38" fill="#0a0a0a"/><circle cx="50" cy="50" r="30" fill="none" stroke="#222" stroke-width=".6"/>' +
+    '<circle cx="50" cy="50" r="22" fill="none" stroke="#222" stroke-width=".6"/><circle cx="50" cy="50" r="12" fill="#c0392b"/>' +
+    '<circle cx="50" cy="50" r="1.6" fill="#1c1c1e"/></svg>');
+
+  const $ = id => document.getElementById(id);
+  const audio = $("audio");
+  let np = null;               // last now-playing payload
+  let anchorOffset = 0, anchorTime = 0;
+  let wantPlaying = false;
+  let reconnecting = false;    // ignore the 'pause' that swapping src fires
+
+  // ---------- Audio ----------
+  function startStream() {
+    wantPlaying = true;
+    reconnecting = true;
+    // Always reconnect to the live edge (a paused Icecast stream would otherwise resume stale).
+    audio.src = STREAM_URL + (STREAM_URL.includes("?") ? "&" : "?") + "t=" + Date.now();
+    setStatus("Bufferen…");
+    audio.play().catch(err => { setStatus("Tik op ▶ om af te spelen"); wantPlaying = false; render(); });
+    render();
+  }
+  function stopStream() {
+    wantPlaying = false;
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();              // actually drop the Icecast connection
+    setStatus("");
+    render();
+  }
+  $("play").addEventListener("click", () => wantPlaying ? stopStream() : startStream());
+
+  audio.addEventListener("playing", () => { reconnecting = false; setStatus(""); render(); });
+  audio.addEventListener("waiting", () => wantPlaying && setStatus("Bufferen…"));
+  audio.addEventListener("error", () => {
+    if (!wantPlaying) return;
+    setStatus("Stream onderbroken, opnieuw verbinden…");
+    setTimeout(() => wantPlaying && startStream(), 3000);
+  });
+  // e.g. paused from the lock screen / AirPlay receiver
+  audio.addEventListener("pause", () => { if (wantPlaying && !reconnecting) { wantPlaying = false; render(); } });
+
+  // AirPlay picker (Safari only)
+  if (window.WebKitPlaybackTargetAvailabilityEvent) {
+    audio.addEventListener("webkitplaybacktargetavailabilitychanged", e => {
+      $("airplay").hidden = e.availability !== "available";
+    });
+    $("airplay").addEventListener("click", () => audio.webkitShowPlaybackTargetPicker());
+  }
+
+  // ---------- Media Session (lock screen / Control Center / AirPlay) ----------
+  const ms = "mediaSession" in navigator ? navigator.mediaSession : null;
+  if (ms) {
+    const on = (a, fn) => { try { ms.setActionHandler(a, fn); } catch {} };
+    on("play", startStream);
+    on("pause", stopStream);
+    on("stop", stopStream);
+    // A record can't be scrubbed: disable seek/skip so iOS shows a clean play/pause.
+    ["seekbackward", "seekforward", "seekto", "previoustrack", "nexttrack"].forEach(a => on(a, null));
+  }
+
+  function updateMediaSession() {
+    if (!ms) return;
+    const playing = np && np.code === 200;
+    const cover = playing && np.cover ? np.cover : null;
+    ms.metadata = new MediaMetadata({
+      title: playing ? (np.title || "Vinyl") : "Vinyl Stream",
+      artist: playing ? (np.artist || "") : "Wacht op een plaat…",
+      album: playing ? currentAlbumLabel() : "",
+      artwork: cover
+        ? [{ src: cover, sizes: "600x600", type: "image/jpeg" }]
+        : [{ src: IDLE_COVER, sizes: "512x512", type: "image/svg+xml" }],
+    });
+    ms.playbackState = wantPlaying ? "playing" : "paused";
+    updatePositionState();
+  }
+  function updatePositionState() {
+    if (!ms || !ms.setPositionState) return;
+    try {
+      const pos = positionMs();
+      if (pos == null) { ms.setPositionState(); return; }
+      ms.setPositionState({ duration: np.duration_ms / 1000, position: Math.min(pos, np.duration_ms) / 1000, playbackRate: 1 });
+    } catch {}
+  }
+
+  // ---------- Now playing (SSE from the Pi) ----------
+  function currentAlbumLabel() {
+    const t = np && np.tracklist && np.tracklist.find(t => t.title === np.title);
+    return t ? `Kant ${t.position[0]} · ${t.position}` : "";
+  }
+  function positionMs() {
+    if (!np || np.code !== 200 || !np.duration_ms || !anchorTime) return null;
+    return anchorOffset + (Date.now() - anchorTime);
+  }
+
+  function applyNowPlaying(data) {
+    const changed = !np || np.title !== data.title || np.artist !== data.artist || np.cover !== data.cover || np.code !== data.code;
+    const trackChanged = !np || np.title !== data.title || np.artist !== data.artist;
+    np = data;
+    if (np.duration_ms > 0 && (trackChanged || !anchorTime || np.play_offset_at)) {
+      const lag = np.play_offset_at ? Math.max(0, Date.now() - np.play_offset_at) : 0;
+      anchorOffset = (np.play_offset_ms || 0) + lag;
+      anchorTime = Date.now();
+    } else if (!np.duration_ms) {
+      anchorTime = 0;
+    }
+    if (changed) { render(); updateMediaSession(); } else updatePositionState();
+  }
+
+  let es;
+  function connectEvents() {
+    if (es) es.close();
+    es = new EventSource("/events");
+    es.onmessage = e => { try { applyNowPlaying(JSON.parse(e.data)); } catch {} };
+    es.onerror = () => { /* EventSource retries by itself */ };
+  }
+  // Backup poll: iOS may suspend the SSE connection while the screen is locked.
+  async function poll() {
+    try { applyNowPlaying(await (await fetch("/now-playing", { cache: "no-store" })).json()); } catch {}
+  }
+  setInterval(poll, 15000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") { poll(); connectEvents(); }
+  });
+
+  // ---------- UI ----------
+  const fmt = ms => { const s = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+  function setStatus(t) { $("status").textContent = t; }
+
+  function render() {
+    document.body.classList.toggle("playing", wantPlaying);
+    $("play").setAttribute("aria-label", wantPlaying ? "Stop" : "Afspelen");
+    if (ms) ms.playbackState = wantPlaying ? "playing" : "paused";
+    if (!np) return;
+    const playing = np.code === 200;
+    const cover = playing && np.cover ? np.cover : IDLE_COVER;
+    if ($("cover").getAttribute("src") !== cover) $("cover").src = cover;
+    $("backdrop").style.backgroundImage = `url("${cover}")`;
+    $("title").textContent = playing ? np.title : (np.title || "Kies een plaat uit en zet hem aan");
+    $("artist").textContent = playing ? np.artist : "";
+    $("track").textContent = playing ? currentAlbumLabel() : "";
+    document.title = playing ? `${np.title} – ${np.artist}` : "Vinyl";
+    tick();
+  }
+
+  function tick() {
+    const pos = positionMs();
+    $("progress").classList.toggle("hidden", pos == null);
+    if (pos == null) return;
+    const p = Math.min(pos, np.duration_ms);
+    $("fill").style.width = (p / np.duration_ms * 100) + "%";
+    $("elapsed").textContent = fmt(p);
+    $("remaining").textContent = "-" + fmt(np.duration_ms - p);
+  }
+  setInterval(tick, 500);
+
+  connectEvents();
+  poll();
+  render();
+})();
+</script>
+</body>
+</html>
